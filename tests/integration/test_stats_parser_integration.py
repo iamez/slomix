@@ -7,6 +7,7 @@ other parity tests deliberately characterize their zero-player output.
 """
 
 import errno
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -102,6 +103,29 @@ class TestStatsParserIntegration:
         # 10 cumulative kills - 4 R1 kills = 6 R2 kills; reset revives stay 7.
         # A renamed player must still match by GUID rather than name.
         assert_r2(parser.parse_stats_file(str(pair[1])), pair[0].name)
+
+    @pytest.mark.parametrize(("tab_changes", "dropped_count", "level"), [
+        pytest.param({0: 899}, 1, logging.INFO, id="damage-given"),
+        pytest.param({1: 399}, 1, logging.INFO, id="damage-received"),
+        pytest.param({0: 899, 1: 399}, 2, logging.WARNING, id="both-damage-counters"),
+        pytest.param({22: 4}, 1, logging.INFO, id="time-played"),
+    ])
+    def test_r2_reset_log_counts_distinct_wire_counters(self, parser, pair, caplog, tab_changes, dropped_count, level):
+        header, player_line = pair[1].read_text(encoding="utf-8").split("\n", 1)
+        weapons, tabs = player_line.split("\t", 1)
+        fields = tabs.split("\t")
+        for index, value in tab_changes.items():
+            fields[index] = str(value)
+        pair[1].write_text(header + "\n" + weapons + "\t" + "\t".join(fields), encoding="utf-8")
+
+        with caplog.at_level(logging.INFO, logger="bot.community_stats_parser"):
+            result = parser.parse_stats_file(str(pair[1]))
+        player = one_player(result, 2)
+        assert player["r2_counter_reset_fallback"] is True
+        assert player["kills"] == 10
+        message, = [record for record in caplog.records if record.msg.startswith("[R2 RESET FALLBACK]")]
+        assert f"dropped_count={dropped_count} " in message.getMessage()
+        assert message.levelno == level
 
     def test_orphan_round_2_keeps_cumulative_counters(self, parser, pair, tmp_path):
         orphan_dir = tmp_path / "orphan"
