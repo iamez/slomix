@@ -241,15 +241,11 @@ class TestLegacyStatsFixtureIntegration:
         filepath = str(round2_files[0])
         result = parser.parse_stats_file(filepath)
 
-        assert result is not None, "Parser returned None for R2 file"
-        assert isinstance(result, dict)
-        # R2 parsing should succeed if matching R1 exists
-        if result.get("success", True) and "players" in result:
-            for player in result["players"]:
-                # After differential, kills should be non-negative
-                # (negative would indicate a calculation bug)
-                assert player.get("kills", 0) >= 0, \
-                    f"Negative R2 differential kills for {player.get('guid')}"
+        assert result["success"] is True, f"Parser failed on R2 file: {filepath}"
+        assert result.get("differential_calculation") is True, f"R2 differential was not applied: {filepath}"
+        assert result["players"], f"No players parsed from R2 file: {filepath}"
+        for player in result["players"]:
+            assert player["kills"] >= 0, f"Negative R2 differential kills for {player['guid']}"
 
     def test_parse_nonexistent_file_returns_error(self, parser):
         """Parser handles missing files gracefully without crashing."""
@@ -272,11 +268,9 @@ class TestLegacyStatsFixtureIntegration:
         # Test on up to 5 files for broader coverage
         for filepath in round1_files[:5]:
             result = parser.parse_stats_file(str(filepath))
-            if not result or not result.get("success"):
-                continue
-
-            players = result.get("players", [])
-            for player in players:
+            assert result["success"] is True, f"Parser failed on corpus file: {filepath.name}"
+            assert result["players"], f"No players parsed from corpus file: {filepath.name}"
+            for player in result["players"]:
                 kills = player.get("kills", 0)
                 damage_given = player.get("damage_given", 0)
 
