@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+import pytest_asyncio
 
 # Add project root to Python path
 project_root = Path(__file__).parent.parent
@@ -61,6 +62,26 @@ async def test_db_config():
     """An explicitly isolated, newly created database for this test only."""
     async with isolated_database() as config:
         yield config
+
+
+@pytest_asyncio.fixture(scope="module")
+async def canonical_sql_db():
+    """Own one disposable PostgreSQL schema per SQL test module."""
+    import psycopg2
+
+    async with isolated_database() as config:
+        connection = psycopg2.connect(
+            host=config["host"], port=config["port"], dbname=config["database"],
+            user=config["user"], password=config["password"], connect_timeout=5,
+        )
+        try:
+            connection.autocommit = True
+            with connection.cursor() as cursor:
+                cursor.execute((project_root / "tools/schema_postgresql.sql").read_text())
+                cursor.execute("SET statement_timeout = '5s'")
+            yield connection
+        finally:
+            connection.close()
 
 
 @pytest.fixture
@@ -425,7 +446,7 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(pytest.mark.e2e)
 
         # Add requires_db marker if test uses db fixtures
-        if {"db_adapter", "clean_test_db", "test_db_config"}.intersection(item.fixturenames):
+        if {"db_adapter", "clean_test_db", "test_db_config", "canonical_sql_db"}.intersection(item.fixturenames):
             item.add_marker(pytest.mark.requires_db)
 
         # The fixture separately validates the target before its first connection.
