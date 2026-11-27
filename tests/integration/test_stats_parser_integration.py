@@ -189,28 +189,28 @@ def test_explicit_local_corpus_is_not_silent_success():
         pytest.skip("Optional corpus not requested; deterministic parser contracts run independently")
     directory = Path(selected)
     assert directory.is_dir(), "Requested corpus directory is missing"
-    files = sorted(directory.glob("*-round-1.txt"))[:5]
-    assert files, "Requested corpus has no R1 files"
+    round1_files = sorted(directory.glob("*-round-1.txt"))[:5]
+    assert round1_files, "Requested corpus has no R1 files"
+    round2_files = sorted(directory.glob("*-round-2.txt"))[:5]
     parser = C0RNP0RN3StatsParser(allow_legacy_r1_fallback=False)
-    evaluated = 0
-    for path in files:
+    for path in round1_files + round2_files:
         result = parser.parse_stats_file(str(path))
         assert result["success"] is True, path.name
         assert result["players"], path.name
         assert result["total_players"] == len(result["players"])
+        if path in round2_files:
+            assert result.get("differential_calculation") is True, f"R2 differential was not applied: {path.name}"
+            assert not result.get("is_orphan_r2"), path.name
         for player in result["players"]:
             assert player["guid"]
             assert player["kills"] >= 0
             assert player["deaths"] >= 0
             assert player["damage_given"] >= 0
-            evaluated += 1
-    assert evaluated > 0
 
 
 # Preserve the published historical fixture smoke alongside the stronger oracles.
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures" / "sample_stats_files"
 
-LOCAL_STATS_DIR = Path(__file__).parent.parent.parent / "bot" / "local_stats"
 
 class TestLegacyStatsFixtureIntegration:
     """End-to-end parsing of real stats files through the production parser."""
@@ -243,51 +243,6 @@ class TestLegacyStatsFixtureIntegration:
         assert result["map_name"] == "goldrush"
         assert isinstance(result["players"], list)
 
-    def test_parse_real_round_1_produces_player_data(self, parser):
-        """Parser extracts player data from a real production stats file."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round1_files = sorted(LOCAL_STATS_DIR.glob("*-round-1.txt"))
-        if not round1_files:
-            pytest.skip("No round-1 stats files in local_stats/")
-
-        filepath = str(round1_files[0])
-        result = parser.parse_stats_file(filepath)
-
-        assert result is not None, "Parser returned None for real file"
-        assert result.get("success", False), f"Parser failed on real file: {result}"
-        players = result.get("players", [])
-        assert len(players) > 0, f"No players parsed from real file: {filepath}"
-
-        for player in players:
-            # Each player must have core fields
-            assert "guid" in player, f"Player missing guid: {player.keys()}"
-            assert "kills" in player, f"Player missing kills: {player.keys()}"
-            assert "deaths" in player, f"Player missing deaths: {player.keys()}"
-
-            # Kills and deaths must be non-negative
-            assert player["kills"] >= 0, f"Negative kills: {player['kills']}"
-            assert player["deaths"] >= 0, f"Negative deaths: {player['deaths']}"
-
-    def test_parse_real_round_2_applies_differential(self, parser):
-        """Parser handles Round 2 differential calculation on real files."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round2_files = sorted(LOCAL_STATS_DIR.glob("*-round-2.txt"))
-        if not round2_files:
-            pytest.skip("No round-2 stats files in local_stats/")
-
-        filepath = str(round2_files[0])
-        result = parser.parse_stats_file(filepath)
-
-        assert result["success"] is True, f"Parser failed on R2 file: {filepath}"
-        assert result.get("differential_calculation") is True, f"R2 differential was not applied: {filepath}"
-        assert result["players"], f"No players parsed from R2 file: {filepath}"
-        for player in result["players"]:
-            assert player["kills"] >= 0, f"Negative R2 differential kills for {player['guid']}"
-
     def test_parse_nonexistent_file_returns_error(self, parser):
         """Parser handles missing files gracefully without crashing."""
         result = parser.parse_stats_file("/nonexistent/path/fake-round-1.txt")
@@ -296,32 +251,6 @@ class TestLegacyStatsFixtureIntegration:
         # Should indicate failure, not crash
         if "success" in result:
             assert not result["success"], "Parser reported success for missing file"
-
-    def test_data_integrity_constraints_on_real_files(self, parser):
-        """Verify data integrity constraints on real parsed stats."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round1_files = sorted(LOCAL_STATS_DIR.glob("*-round-1.txt"))
-        if not round1_files:
-            pytest.skip("No round-1 stats files in local_stats/")
-
-        # Test on up to 5 files for broader coverage
-        for filepath in round1_files[:5]:
-            result = parser.parse_stats_file(str(filepath))
-            assert result["success"] is True, f"Parser failed on corpus file: {filepath.name}"
-            assert result["players"], f"No players parsed from corpus file: {filepath.name}"
-            for player in result["players"]:
-                kills = player.get("kills", 0)
-                damage_given = player.get("damage_given", 0)
-
-                # damage_given should be non-negative
-                assert damage_given >= 0, \
-                    f"Negative damage_given: {damage_given} in {filepath.name}"
-
-                # kills should be non-negative
-                assert kills >= 0, \
-                    f"Negative kills: {kills} in {filepath.name}"
 
     def test_parser_strip_color_codes_consistency(self, parser):
         """Color code stripping is consistent between parser and utils module."""
