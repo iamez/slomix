@@ -64,6 +64,7 @@ def assert_r1(result):
 def assert_r2(result, r1_name):
     player = one_player(result, 2)
     assert result["differential_calculation"] is True
+    assert not result.get("is_orphan_r2")
     assert result["r1_filename"] == r1_name
     expected = dict(name="After", kills=6, deaths=3, headshots=5,
                     damage_given=1200, damage_received=600, time_played_seconds=240,
@@ -101,6 +102,22 @@ class TestStatsParserIntegration:
         # 10 cumulative kills - 4 R1 kills = 6 R2 kills; reset revives stay 7.
         # A renamed player must still match by GUID rather than name.
         assert_r2(parser.parse_stats_file(str(pair[1])), pair[0].name)
+
+    def test_orphan_round_2_keeps_cumulative_counters(self, parser, pair, tmp_path):
+        orphan_dir = tmp_path / "orphan"
+        orphan_dir.mkdir()
+        orphan = orphan_dir / pair[1].name
+        orphan.write_bytes(pair[1].read_bytes())
+
+        result = parser.parse_stats_file(str(orphan))
+        player = one_player(result, 2)
+        assert result["is_orphan_r2"] is True
+        assert not result.get("differential_calculation")
+        assert "match_summary" not in result
+        assert "r1_filename" not in result
+        expected = dict(kills=10, deaths=5, headshots=8, damage_given=2100,
+                        damage_received=1000, time_played_seconds=540)
+        assert {key: player[key] for key in expected} == expected
 
     def test_missing_file_has_explicit_error_contract(self, parser, tmp_path):
         missing = tmp_path / "2026-01-01-120000-goldrush-round-1.txt"
