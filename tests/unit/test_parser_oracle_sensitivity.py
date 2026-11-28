@@ -58,7 +58,18 @@ def test_requested_corpus_failure_cannot_silently_continue(tmp_path, monkeypatch
         _corpus_contract()
 
 
-def test_requested_valid_synthetic_corpus_is_actually_evaluated(tmp_path, monkeypatch):
-    write_round_pair(tmp_path)
+@pytest.mark.parametrize("include_r2", [True, False], ids=["paired", "r1-only"])
+def test_requested_valid_synthetic_corpus_is_actually_evaluated(tmp_path, monkeypatch, include_r2):
+    _, r2 = write_round_pair(tmp_path)
+    if not include_r2:
+        r2.unlink()
     monkeypatch.setenv("SLOMIX_PARSER_CORPUS", str(tmp_path))
     _corpus_contract()
+
+
+def test_requested_corpus_rejects_orphan_r2(tmp_path, monkeypatch):
+    r1, _ = write_round_pair(tmp_path)
+    r1.rename(tmp_path / "2026-01-03-120000-goldrush-round-1.txt")
+    monkeypatch.setenv("SLOMIX_PARSER_CORPUS", str(tmp_path))
+    with pytest.raises(AssertionError, match="R2 differential was not applied"):
+        _corpus_contract()

@@ -773,7 +773,9 @@ class C0RNP0RN3StatsParser:
             if use_r2_raw:
                 r1_obj = r1_player.get('objective_stats', {}) or {}
                 r2_obj = r2_player.get('objective_stats', {}) or {}
-                log_fn = logger.warning if len(reset_fields) >= 2 else logger.info
+                # The top-level and objective damage fields mirror the same wire counters.
+                dropped_count = len({field.removeprefix("objective.") for field in reset_fields})
+                log_fn = logger.warning if dropped_count >= 2 else logger.info
                 log_fn(
                     "[R2 RESET FALLBACK] player=%s guid=%s dropped_fields=%s "
                     "dropped_count=%d mode=use_r2_raw "
@@ -783,7 +785,7 @@ class C0RNP0RN3StatsParser:
                     player_name,
                     r2_player.get('guid', 'UNKNOWN'),
                     ",".join(reset_fields),
-                    len(reset_fields),
+                    dropped_count,
                     r1_player.get('kills', 0),
                     r2_player.get('kills', 0),
                     r1_player.get('deaths', 0),

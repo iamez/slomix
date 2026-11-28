@@ -3,20 +3,16 @@
 Two layers:
 1. The rules table itself is well-formed (unique names, valid tiers/
    severities/tables) — pure Python, always runs.
-2. Every rule's SQL predicate at least PARSES against the real schema
-   (LIMIT 0 query) — DB-dependent, skipped cleanly when unreachable so this
-   suite doesn't become a hidden DB requirement for `pytest tests/unit`.
+2. PostgreSQL checks SQL plans and bucket totals in an explicit disposable
+   database. Assertions about historical data use a separate live audit.
 """
 from __future__ import annotations
 
-import sys
-from pathlib import Path
+import os
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-
-from scripts.data_plausibility_audit import (  # noqa: E402
+from scripts.data_plausibility_audit import (
     PROVENANCE_CUTOFF,
     RULES,
     TREND_RULES,
@@ -38,7 +34,7 @@ from scripts.data_plausibility_audit import (  # noqa: E402
     validate_rules,
     validate_trend_rules,
 )
-from shared.round_time import round_duration_sql  # noqa: E402
+from shared.round_time import round_duration_sql
 
 
 def test_rules_table_is_well_formed():
@@ -106,38 +102,25 @@ def test_sql_builders_produce_nonempty_statements():
 # ── DB-dependent: predicates must actually PARSE against the schema ────────
 
 
-def _try_connect():
-    # get_connection() raises SystemExit (not an Exception subclass) when the
-    # POSTGRES_* env vars are absent — exactly the CI situation — so catching
-    # bare Exception is not enough for the "skip cleanly without a DB" promise.
-    try:
-        conn = get_connection()
-    except (Exception, SystemExit):
-        return None
-    return conn
-
-
 @pytest.fixture(scope="module")
-def db_conn():
-    conn = _try_connect()
-    if conn is None:
-        pytest.skip("Database unreachable — skipping DB-dependent plausibility-audit tests")
-    yield conn
-    conn.close()
+def live_db_conn():
+    if os.environ.get("SLOMIX_RUN_LIVE_PLAUSIBILITY_TESTS") != "1":
+        pytest.skip("Historical assertions require an explicit live plausibility audit")
+    connection = get_connection()
+    try:
+        yield connection
+    finally:
+        connection.close()
 
 
 @pytest.mark.parametrize("rule", RULES, ids=[r.name for r in RULES])
-def test_rule_predicate_parses_against_schema(db_conn, rule):
-    """Run each rule's count/split/top-rows SQL as `... LIMIT 0` (no rows read,
-    still forces the planner to resolve every column/cast/regex in the
-    predicate). A rule that references a renamed column or a bad cast fails
-    here instead of silently reporting 0 violations forever in production.
-    """
-    with db_conn.cursor() as cur:
-        cur.execute(build_count_sql(rule))
-        cur.execute(build_split_sql(rule))
-        sql, _labels = build_top_rows_sql(rule, 0)  # LIMIT 0 — plan/parse only, no rows
-        cur.execute(sql)
+def test_rule_predicate_parses_against_schema(canonical_sql_db, rule):
+    """Resolve every column, cast and predicate without executing the queries."""
+    with canonical_sql_db.cursor() as cur:
+        cur.execute("EXPLAIN " + build_count_sql(rule))
+        cur.execute("EXPLAIN " + build_split_sql(rule))
+        sql, _labels = build_top_rows_sql(rule, 1)
+        cur.execute("EXPLAIN " + sql)
 
 
 # ── Duration doctrine (PR #770): actual_time is a TARGET, not a measurement ──
@@ -269,7 +252,7 @@ def test_the_consistency_rule_is_r1_only_and_stays_green():
 
 @pytest.mark.parametrize(
     "rule", [r for r in RULES if r.acknowledged], ids=lambda r: r.name)
-def test_no_acknowledgement_has_outlived_its_reason(db_conn, rule):
+def test_no_acknowledgement_has_outlived_its_reason(live_db_conn, rule):
     """When the repair lands and the live count reaches zero, the
     acknowledgement is stale and has to go -- otherwise a future recurrence of
     the same breakage would be silently excused."""
@@ -277,7 +260,7 @@ def test_no_acknowledgement_has_outlived_its_reason(db_conn, rule):
     # COUNT(*) and reading a "live" column out of it silently yields nothing,
     # which this test would then report as "the acknowledgement is stale" --
     # a wrong verdict rather than an error.
-    with db_conn.cursor() as cur:
+    with live_db_conn.cursor() as cur:
         cur.execute(build_split_sql(rule))
         row = cur.fetchone()
     assert row is not None and len(row) == 3, (
@@ -477,21 +460,21 @@ def test_the_dead_time_share_rule_keeps_its_provenance_after_the_repair():
 
 
 @pytest.mark.parametrize("rule", TREND_RULES, ids=[r.name for r in TREND_RULES])
-def test_trend_statistic_parses_against_schema(db_conn, rule):
-    with db_conn.cursor() as cur:
-        cur.execute(build_trend_sql(rule) + " LIMIT 0")
+def test_trend_statistic_parses_against_schema(canonical_sql_db, rule):
+    with canonical_sql_db.cursor() as cur:
+        cur.execute("EXPLAIN " + build_trend_sql(rule))
 
 
 @pytest.mark.parametrize(
     "rule", [r for r in TREND_RULES if r.known_shifts], ids=lambda r: r.name)
-def test_every_known_shift_still_fires(db_conn, rule):
+def test_every_known_shift_still_fires(live_db_conn, rule):
     """A known shift is an explanation attached to a month. If the month stops
     firing, the explanation is describing something that is no longer there --
     which is exactly what happens the day we rewrite that history (the phase-3
     reconstruction in docs/PLAN.md rewrites pre-2026-04 dead times). Fail then,
     loudly, rather than carry a note about a shift that no longer exists.
     """
-    with db_conn.cursor() as cur:
+    with live_db_conn.cursor() as cur:
         cur.execute(build_trend_sql(rule))
         series = [MonthlyPoint(month=str(m), rows=int(n), value=None if v is None else float(v))
                   for m, n, v in cur.fetchall()]
@@ -504,10 +487,10 @@ def test_every_known_shift_still_fires(db_conn, rule):
 
 
 @pytest.mark.parametrize("rule", TREND_RULES, ids=[r.name for r in TREND_RULES])
-def test_the_live_database_carries_no_unexplained_shift(db_conn, rule):
+def test_the_live_database_carries_no_unexplained_shift(live_db_conn, rule):
     """The sensor's steady state. A failure here is the point of the whole
     class: some monthly statistic moved and nobody has written down why."""
-    with db_conn.cursor() as cur:
+    with live_db_conn.cursor() as cur:
         cur.execute(build_trend_sql(rule))
         series = [MonthlyPoint(month=str(m), rows=int(n), value=None if v is None else float(v))
                   for m, n, v in cur.fetchall()]
@@ -521,11 +504,11 @@ def test_the_live_database_carries_no_unexplained_shift(db_conn, rule):
 
 @pytest.mark.parametrize(
     "rule", [r for r in TREND_RULES if r.acknowledged], ids=lambda r: r.name)
-def test_no_trend_acknowledgement_has_outlived_its_reason(db_conn, rule):
+def test_no_trend_acknowledgement_has_outlived_its_reason(live_db_conn, rule):
     """The mirror of the per-row stale check. An acknowledgement on a rule
     that no longer fires is not caution — it is a mute left armed over a
     healthy sensor, ready to swallow the next, unrelated break."""
-    with db_conn.cursor() as cur:
+    with live_db_conn.cursor() as cur:
         cur.execute(build_trend_sql(rule))
         series = [MonthlyPoint(month=str(m), rows=int(n), value=None if v is None else float(v))
                   for m, n, v in cur.fetchall()]
@@ -602,10 +585,10 @@ def test_the_split_query_names_three_buckets():
 
 
 @pytest.mark.parametrize("rule", RULES, ids=[r.name for r in RULES])
-def test_the_three_buckets_sum_to_the_total(db_conn, rule):
+def test_the_three_buckets_sum_to_the_total(canonical_sql_db, rule):
     """The arming column must MOVE rows, never drop them. A bucket that does
     not add up is how a sensor quietly stops counting."""
-    with db_conn.cursor() as cur:
+    with canonical_sql_db.cursor() as cur:
         cur.execute(build_count_sql(rule))
         total = int(cur.fetchone()[0])
         cur.execute(build_split_sql(rule))
@@ -615,13 +598,37 @@ def test_the_three_buckets_sum_to_the_total(db_conn, rule):
         f"{rule.name}: buckets {row} do not sum to {total}")
 
 
+def test_split_buckets_cover_cutoff_boundaries(canonical_sql_db):
+    rule = _armed()
+    with canonical_sql_db.cursor() as cur:
+        cur.execute("BEGIN")
+        try:
+            cur.execute("""
+                INSERT INTO rounds (id, round_number) VALUES (101, 1), (102, 1), (103, 1), (104, 1)
+            """)
+            cur.execute("""
+                INSERT INTO player_comprehensive_stats
+                  (round_id, round_date, map_name, round_number, player_guid, player_name, kills, time_played_seconds)
+                VALUES (101, '2025-12-31', 'supply', 1, 'player', 'Player', -1, 60),
+                       (102, '2026-01-01', 'supply', 1, 'player', 'Player', -1, 60),
+                       (103, '2026-04-01', 'supply', 1, 'player', 'Player', -1, 60),
+                       (104, '2026-04-04', 'supply', 1, 'player', 'Player', 1, 60)
+            """)
+            cur.execute(build_count_sql(rule))
+            assert cur.fetchone() == (3,)
+            cur.execute(build_split_sql(rule))
+            assert cur.fetchone() == (1, 1, 1)
+        finally:
+            cur.execute("ROLLBACK")
+
+
 @pytest.mark.parametrize(
     "rule", [r for r in RULES if r.armed_from], ids=lambda r: r.name)
-def test_an_armed_rule_carries_history_and_a_quiet_present(db_conn, rule):
+def test_an_armed_rule_carries_history_and_a_quiet_present(live_db_conn, rule):
     """What arming claims, measured. If `live` ever leaves zero here, the
     defect the arming date closed has come back and the sensor is doing its
     job -- fix the data, do not move the date."""
-    with db_conn.cursor() as cur:
+    with live_db_conn.cursor() as cur:
         cur.execute(build_split_sql(rule))
         backfill, pre_arming, live = (int(v) for v in cur.fetchone())
     assert pre_arming > 0, (

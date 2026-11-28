@@ -7,6 +7,7 @@ other parity tests deliberately characterize their zero-player output.
 """
 
 import errno
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
@@ -64,6 +65,7 @@ def assert_r1(result):
 def assert_r2(result, r1_name):
     player = one_player(result, 2)
     assert result["differential_calculation"] is True
+    assert not result.get("is_orphan_r2")
     assert result["r1_filename"] == r1_name
     expected = dict(name="After", kills=6, deaths=3, headshots=5,
                     damage_given=1200, damage_received=600, time_played_seconds=240,
@@ -101,6 +103,45 @@ class TestStatsParserIntegration:
         # 10 cumulative kills - 4 R1 kills = 6 R2 kills; reset revives stay 7.
         # A renamed player must still match by GUID rather than name.
         assert_r2(parser.parse_stats_file(str(pair[1])), pair[0].name)
+
+    @pytest.mark.parametrize(("tab_changes", "dropped_count", "level"), [
+        pytest.param({0: 899}, 1, logging.INFO, id="damage-given"),
+        pytest.param({1: 399}, 1, logging.INFO, id="damage-received"),
+        pytest.param({0: 899, 1: 399}, 2, logging.WARNING, id="both-damage-counters"),
+        pytest.param({22: 4}, 1, logging.INFO, id="time-played"),
+    ])
+    def test_r2_reset_log_counts_distinct_wire_counters(self, parser, pair, caplog, tab_changes, dropped_count, level):
+        header, player_line = pair[1].read_text(encoding="utf-8").split("\n", 1)
+        weapons, tabs = player_line.split("\t", 1)
+        fields = tabs.split("\t")
+        for index, value in tab_changes.items():
+            fields[index] = str(value)
+        pair[1].write_text(header + "\n" + weapons + "\t" + "\t".join(fields), encoding="utf-8")
+
+        with caplog.at_level(logging.INFO, logger="bot.community_stats_parser"):
+            result = parser.parse_stats_file(str(pair[1]))
+        player = one_player(result, 2)
+        assert player["r2_counter_reset_fallback"] is True
+        assert player["kills"] == 10
+        message, = [record for record in caplog.records if record.msg.startswith("[R2 RESET FALLBACK]")]
+        assert f"dropped_count={dropped_count} " in message.getMessage()
+        assert message.levelno == level
+
+    def test_orphan_round_2_keeps_cumulative_counters(self, parser, pair, tmp_path):
+        orphan_dir = tmp_path / "orphan"
+        orphan_dir.mkdir()
+        orphan = orphan_dir / pair[1].name
+        orphan.write_bytes(pair[1].read_bytes())
+
+        result = parser.parse_stats_file(str(orphan))
+        player = one_player(result, 2)
+        assert result["is_orphan_r2"] is True
+        assert not result.get("differential_calculation")
+        assert "match_summary" not in result
+        assert "r1_filename" not in result
+        expected = dict(kills=10, deaths=5, headshots=8, damage_given=2100,
+                        damage_received=1000, time_played_seconds=540)
+        assert {key: player[key] for key in expected} == expected
 
     def test_missing_file_has_explicit_error_contract(self, parser, tmp_path):
         missing = tmp_path / "2026-01-01-120000-goldrush-round-1.txt"
@@ -148,28 +189,28 @@ def test_explicit_local_corpus_is_not_silent_success():
         pytest.skip("Optional corpus not requested; deterministic parser contracts run independently")
     directory = Path(selected)
     assert directory.is_dir(), "Requested corpus directory is missing"
-    files = sorted(directory.glob("*-round-1.txt"))[:5]
-    assert files, "Requested corpus has no R1 files"
+    round1_files = sorted(directory.glob("*-round-1.txt"))[:5]
+    assert round1_files, "Requested corpus has no R1 files"
+    round2_files = sorted(directory.glob("*-round-2.txt"))[:5]
     parser = C0RNP0RN3StatsParser(allow_legacy_r1_fallback=False)
-    evaluated = 0
-    for path in files:
+    for path in round1_files + round2_files:
         result = parser.parse_stats_file(str(path))
         assert result["success"] is True, path.name
         assert result["players"], path.name
         assert result["total_players"] == len(result["players"])
+        if path in round2_files:
+            assert result.get("differential_calculation") is True, f"R2 differential was not applied: {path.name}"
+            assert not result.get("is_orphan_r2"), path.name
         for player in result["players"]:
             assert player["guid"]
             assert player["kills"] >= 0
             assert player["deaths"] >= 0
             assert player["damage_given"] >= 0
-            evaluated += 1
-    assert evaluated > 0
 
 
 # Preserve the published historical fixture smoke alongside the stronger oracles.
 FIXTURE_DIR = Path(__file__).parent.parent / "fixtures" / "sample_stats_files"
 
-LOCAL_STATS_DIR = Path(__file__).parent.parent.parent / "bot" / "local_stats"
 
 class TestLegacyStatsFixtureIntegration:
     """End-to-end parsing of real stats files through the production parser."""
@@ -202,55 +243,6 @@ class TestLegacyStatsFixtureIntegration:
         assert result["map_name"] == "goldrush"
         assert isinstance(result["players"], list)
 
-    def test_parse_real_round_1_produces_player_data(self, parser):
-        """Parser extracts player data from a real production stats file."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round1_files = sorted(LOCAL_STATS_DIR.glob("*-round-1.txt"))
-        if not round1_files:
-            pytest.skip("No round-1 stats files in local_stats/")
-
-        filepath = str(round1_files[0])
-        result = parser.parse_stats_file(filepath)
-
-        assert result is not None, "Parser returned None for real file"
-        assert result.get("success", False), f"Parser failed on real file: {result}"
-        players = result.get("players", [])
-        assert len(players) > 0, f"No players parsed from real file: {filepath}"
-
-        for player in players:
-            # Each player must have core fields
-            assert "guid" in player, f"Player missing guid: {player.keys()}"
-            assert "kills" in player, f"Player missing kills: {player.keys()}"
-            assert "deaths" in player, f"Player missing deaths: {player.keys()}"
-
-            # Kills and deaths must be non-negative
-            assert player["kills"] >= 0, f"Negative kills: {player['kills']}"
-            assert player["deaths"] >= 0, f"Negative deaths: {player['deaths']}"
-
-    def test_parse_real_round_2_applies_differential(self, parser):
-        """Parser handles Round 2 differential calculation on real files."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round2_files = sorted(LOCAL_STATS_DIR.glob("*-round-2.txt"))
-        if not round2_files:
-            pytest.skip("No round-2 stats files in local_stats/")
-
-        filepath = str(round2_files[0])
-        result = parser.parse_stats_file(filepath)
-
-        assert result is not None, "Parser returned None for R2 file"
-        assert isinstance(result, dict)
-        # R2 parsing should succeed if matching R1 exists
-        if result.get("success", True) and "players" in result:
-            for player in result["players"]:
-                # After differential, kills should be non-negative
-                # (negative would indicate a calculation bug)
-                assert player.get("kills", 0) >= 0, \
-                    f"Negative R2 differential kills for {player.get('guid')}"
-
     def test_parse_nonexistent_file_returns_error(self, parser):
         """Parser handles missing files gracefully without crashing."""
         result = parser.parse_stats_file("/nonexistent/path/fake-round-1.txt")
@@ -259,34 +251,6 @@ class TestLegacyStatsFixtureIntegration:
         # Should indicate failure, not crash
         if "success" in result:
             assert not result["success"], "Parser reported success for missing file"
-
-    def test_data_integrity_constraints_on_real_files(self, parser):
-        """Verify data integrity constraints on real parsed stats."""
-        if not LOCAL_STATS_DIR.exists():
-            pytest.skip("local_stats directory not found")
-
-        round1_files = sorted(LOCAL_STATS_DIR.glob("*-round-1.txt"))
-        if not round1_files:
-            pytest.skip("No round-1 stats files in local_stats/")
-
-        # Test on up to 5 files for broader coverage
-        for filepath in round1_files[:5]:
-            result = parser.parse_stats_file(str(filepath))
-            if not result or not result.get("success"):
-                continue
-
-            players = result.get("players", [])
-            for player in players:
-                kills = player.get("kills", 0)
-                damage_given = player.get("damage_given", 0)
-
-                # damage_given should be non-negative
-                assert damage_given >= 0, \
-                    f"Negative damage_given: {damage_given} in {filepath.name}"
-
-                # kills should be non-negative
-                assert kills >= 0, \
-                    f"Negative kills: {kills} in {filepath.name}"
 
     def test_parser_strip_color_codes_consistency(self, parser):
         """Color code stripping is consistent between parser and utils module."""

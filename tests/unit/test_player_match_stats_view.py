@@ -2,20 +2,16 @@
 
 Two layers, same split as the plausibility-audit suite:
 1. the migration text itself is well-formed — pure file reading, always runs;
-2. the view in a live database returns exactly what the hand-rolled per-match
-   GROUP BY returned — skipped cleanly when no database is reachable.
+2. the migrated view in a disposable database returns the same totals as the
+   hand-rolled GROUP BY for representative valid and excluded rows.
 """
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(_REPO_ROOT))
-
-from scripts.data_plausibility_audit import get_connection  # noqa: E402
 
 MIGRATION = _REPO_ROOT / "migrations" / "078_player_match_stats_view.sql"
 
@@ -88,13 +84,40 @@ def test_grants_are_role_guarded():
 
 
 @pytest.fixture(scope="module")
-def db_conn():
-    try:
-        conn = get_connection()
-    except (Exception, SystemExit):
-        pytest.skip("Database unreachable — skipping DB-dependent view tests")
-    yield conn
-    conn.close()
+def db_conn(canonical_sql_db):
+    with canonical_sql_db.cursor() as cur:
+        # Exercise the migration itself, including replay, independently of the
+        # view definition bundled with the schema snapshot.
+        cur.execute(_migration_text())
+        cur.execute(_migration_text())
+        cur.execute("""
+            INSERT INTO rounds (id, match_id, round_number, is_valid, round_status) VALUES
+              (101, 'paired', 1, true, 'completed'),
+              (102, 'paired', 2, true, 'completed'),
+              (103, 'paired', 0, true, 'completed'),
+              (104, 'orphan', 2, true, 'orphan_r2'),
+              (105, 'invalid', 1, false, 'completed'),
+              (106, NULL, 1, true, 'completed'),
+              (107, 'single', 1, true, 'completed')
+        """)
+        cur.execute("""
+            INSERT INTO player_comprehensive_stats
+              (round_id, round_date, map_name, round_number, player_guid, player_name,
+               damage_given, kills, xp, gibs, revives_given, headshots, time_played_seconds)
+            SELECT r.id, '2026-11-27', 'supply', r.round_number, 'player', 'Player',
+                   samples.damage, samples.kills, 3, 4, 5, 6, 60
+            FROM rounds r
+            JOIN (VALUES (101, 100, 1), (102, 200, 2), (103, 10000, 100),
+                         (104, 10000, 100), (105, 10000, 100), (106, 10000, 100),
+                         (107, 400, 4)) samples(id, damage, kills) ON samples.id = r.id
+        """)
+        cur.execute("""
+            INSERT INTO player_comprehensive_stats
+              (round_id, round_date, map_name, round_number, player_guid, player_name,
+               damage_given, kills, time_played_seconds)
+            VALUES (101, '2026-11-27', 'supply', 1, 'spectator', 'Spectator', 10000, 100, 0)
+        """)
+    return canonical_sql_db
 
 
 def test_view_equals_the_query_it_replaced(db_conn):
@@ -106,9 +129,10 @@ def test_view_equals_the_query_it_replaced(db_conn):
         cur.execute(VIEW_SUM_SQL)
         view = {(r[0], r[1]): tuple(r[2:]) for r in cur.fetchall()}
 
-    if not legacy:
-        pytest.skip("No match rows in this database — nothing to compare")
-
+    assert legacy == {
+        ("paired", "player"): (300, 3, 6, 8, 10, 12, 120),
+        ("single", "player"): (400, 4, 3, 4, 5, 6, 60),
+    }
     assert set(view) == set(legacy), (
         f"match/player keys differ: {len(set(view) ^ set(legacy))} unmatched"
     )
@@ -120,9 +144,5 @@ def test_view_reports_how_many_halves_a_row_covers(db_conn):
     """`halves` is what lets a caller demand a complete match; a value outside
     1..2 would mean the grouping key is wrong (two matches folded into one)."""
     with db_conn.cursor() as cur:
-        cur.execute("SELECT MIN(halves), MAX(halves) FROM player_match_stats")
-        low, high = cur.fetchone()
-    if low is None:
-        pytest.skip("No match rows in this database")
-    assert low >= 1
-    assert high <= 2, "a row covers more than two halves — match_id is not unique per match"
+        cur.execute("SELECT match_id, player_guid, halves FROM player_match_stats ORDER BY match_id")
+        assert cur.fetchall() == [("paired", "player", 2), ("single", "player", 1)]
